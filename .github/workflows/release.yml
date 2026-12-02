@@ -1,0 +1,292 @@
+name: release
+
+# 自动发布：push 任何 v* tag（如 v3.6.0）即触发；也支持手动 dispatch 兜底。
+#
+# 公共发布产物分两种形态：
+#   1. dependent（依赖运行时 / framework-dependent）：纯 IL 包，架构无关，全平台只发一份 any。
+#      目标机需装对应架构的 .NET 11 Runtime，用 `dotnet FastTunnel.Server.dll` 启动。
+#   2. aot（NativeAOT / 自包含）：单文件、零运行时依赖，启动快内存省。
+#      AOT 需要各平台原生工具链，故按平台分 runner（win/linux/macos）分别编译。
+# dependent 一份 + aot 各平台各一份，汇总后由 release job 统一创建 GitHub Release。
+#
+# 每个 RID 都会产出两个包：完整包 FastTunnel-{kind}-{rid}（含 server/ + client/，自托管用），
+# 与客户端包 FastTunnel-Client-{kind}-{rid}（只含 client/，C 端门户下载用，不夹带服务端）。
+#
+# macOS 原生 AOT 走 osx-arm64（Apple Silicon，macos-15 runner）。GitHub 的 mac runner 历史上偶发
+# 排队超时；aot 矩阵已设 fail-fast:false，但仍需留意 mac leg 失败会阻断整个 release job，届时重跑即可。
+# Intel Mac 与任意其它架构统一用架构无关的 dependent-any（装好 .NET Runtime 后可直接跑）。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（tag 名，如 v3.6.0）'
+        required: true
+        default: 'v3.6.0'
+      prerelease:
+        description: '是否预发布'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  DOTNET_VERSION: '11.0.x'
+
+jobs:
+  # ---------- 形态一：依赖运行时版（framework-dependent，纯 IL、架构无关）----------
+  dependent:
+    name: dependent-any
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      # 管理台产物（dashboard-ui）是 FastTunnel.Server 的 Content 项，必须在 publish 之前构建好，
+      # 否则发出去的包里就没有 /ui。产物目录被 .gitignore 排除，只能每次现场构建。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Build dashboard
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dashboard && npm ci --no-audit --no-fund && npm run build)
+          test -f FastTunnel.Server/dashboard-ui/index.html
+
+      - name: Publish portable IL (framework-dependent)
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/dependent/FastTunnel-dependent-any"
+          mkdir -p "$STAGE/server" "$STAGE/client"
+          # 不指定 RID + UseAppHost=false：产物是纯 IL，无平台原生启动器，
+          # x86/x64/arm64 装好对应架构的 .NET Runtime 后都能跑。
+          COMMON="-c Release --self-contained false -p:UseAppHost=false -p:GeneratePackageOnBuild=false --nologo"
+          dotnet publish FastTunnel.Server/FastTunnel.Server.csproj $COMMON -o "$STAGE/server"
+          dotnet publish FastTunnel.Client/FastTunnel.Client.csproj $COMMON -o "$STAGE/client"
+          cp LICENSE "$STAGE/"
+          echo "--- portable IL published ---"
+          du -sh "$STAGE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dependent-any
+          path: dist/dependent/
+          if-no-files-found: error
+
+  # ---------- 形态二：NativeAOT 自包含版（需各平台原生工具链）----------
+  aot:
+    name: aot-${{ matrix.rid }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: win-x64
+            os: windows-latest
+          - rid: linux-x64
+            os: ubuntu-latest
+          - rid: osx-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Build dashboard
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dashboard && npm ci --no-audit --no-fund && npm run build)
+          test -f FastTunnel.Server/dashboard-ui/index.html
+
+      # Windows 上 NativeAOT 需要 MSVC 的 link.exe + LIB/INCLUDE（本机 advapi32.lib 问题同源）。
+      # ilammy/msvc-dev-cmd 把 VS 开发者命令行环境注入 shell。
+      - name: Setup MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install NativeAOT prerequisites (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang zlib1g-dev
+
+      - name: Publish ${{ matrix.rid }} (NativeAOT)
+        shell: bash
+        run: |
+          set -euo pipefail
+          RID="${{ matrix.rid }}"
+          ROOT="dist/aot/FastTunnel-aot-${RID}"
+          mkdir -p "$ROOT/server" "$ROOT/client"
+          COMMON="-c Release -r ${RID} -p:PublishAot=true -p:GeneratePackageOnBuild=false --nologo"
+          dotnet publish FastTunnel.Server/FastTunnel.Server.csproj $COMMON -o "$ROOT/server"
+          dotnet publish FastTunnel.Client/FastTunnel.Client.csproj $COMMON -o "$ROOT/client"
+          cp LICENSE "$ROOT/"
+          echo "--- ${RID} AOT published ---"
+          du -sh "$ROOT"
+
+      - name: Bundle Wintun with the Windows CLI
+        if: matrix.rid == 'win-x64'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'fasttunnel-cli-wintun-0.14.1.zip'
+          $extracted = Join-Path $env:RUNNER_TEMP 'fasttunnel-cli-wintun'
+          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') {
+            throw 'Wintun archive checksum mismatch'
+          }
+          Expand-Archive $archive -DestinationPath $extracted
+          Copy-Item (Join-Path $extracted 'wintun/bin/amd64/wintun.dll') 'dist/aot/FastTunnel-aot-win-x64/client/wintun.dll'
+          Copy-Item (Join-Path $extracted 'wintun/LICENSE.txt') 'dist/aot/FastTunnel-aot-win-x64/client/WINTUN-LICENSE.txt'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aot-${{ matrix.rid }}
+          path: dist/aot/
+          if-no-files-found: error
+
+  # ---------- 统一打包：把各 job 上传的 staging 目录压成 zip/tar.gz ----------
+  package:
+    name: package
+    needs: [dependent, aot]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: staging
+
+      - name: Compress archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p packages
+
+          # win 用 zip，其余用 tar.gz；src 目录内以 entry 为顶层打包到 out。
+          pack() {
+            local src="$1" entry="$2" out="$3"
+            if [[ "$out" == *.zip ]]; then
+              (cd "$src" && zip -qr "$GITHUB_WORKSPACE/$out" "$entry")
+            else
+              (cd "$src" && tar -czf "$GITHUB_WORKSPACE/$out" "$entry")
+            fi
+            echo "packed: $out"
+          }
+
+          for d in staging/*/; do
+            name="$(basename "$d")"          # dependent-any / aot-win-x64
+            kind="${name%%-*}"               # dependent / aot
+            rid="${name#*-}"                 # any / win-x64 / osx-arm64 ...
+            payload="FastTunnel-${kind}-${rid}"
+            if [[ "$rid" == win-* ]]; then ext=zip; else ext=tar.gz; fi
+            chmod +x "$d/$payload/client/ftc"
+            if [[ "$kind" == aot && "$rid" != win-* ]]; then
+              chmod +x "$d/$payload/server/FastTunnel.Server" "$d/$payload/client/FastTunnel.Client"
+            fi
+            if [[ "$kind" == aot ]]; then
+              client_dir="$d/$payload/client"
+              compact="ftc-$rid"
+              compact_stage="$(mktemp -d)"
+              mkdir "$compact_stage/$compact"
+              cp "$client_dir/ftc.ini" "$d/$payload/LICENSE" "$compact_stage/$compact/"
+              if [[ "$rid" == win-x64 ]]; then
+                cp "$client_dir/FastTunnel.Client.exe" "$compact_stage/$compact/ftc.exe"
+                cp "$client_dir/wintun.dll" "$client_dir/WINTUN-LICENSE.txt" "$compact_stage/$compact/"
+              else
+                cp "$client_dir/FastTunnel.Client" "$compact_stage/$compact/ftc"
+                chmod +x "$compact_stage/$compact/ftc"
+              fi
+              pack "$compact_stage" "$compact" "packages/$compact.$ext"
+              rm -rf "$compact_stage"
+            fi
+
+            # 完整包：含 server/ + client/，自托管部署用（保持既有行为不变）。
+            pack "$d" "$payload" "packages/${payload}.${ext}"
+
+            # 客户端包：只把 client/ 提升为顶层，不夹带服务端。
+            client="FastTunnel-Client-${kind}-${rid}"
+            stage="$(mktemp -d)"
+            cp -r "$d/$payload/client" "$stage/$client"
+            pack "$stage" "$client" "packages/${client}.${ext}"
+            if [[ "$kind" == dependent ]]; then
+              cp -r "$stage/$client" "$stage/ftc-portable"
+              cp "$d/$payload/LICENSE" "$stage/ftc-portable/"
+              pack "$stage" ftc-portable packages/ftc-portable.tar.gz
+            fi
+            rm -rf "$stage"
+          done
+
+          echo "=== all archives ==="
+          ls -lh packages
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: packages/
+          if-no-files-found: error
+
+  # ---------- 创建 Release ----------
+  release:
+    name: publish-release
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=${{ inputs.prerelease }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          PRERELEASE: ${{ steps.ver.outputs.prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # 本 job 没有 checkout，gh 无 git remote 上下文，必须显式 --repo。
+          if gh release view "$VERSION" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$VERSION" packages/* --repo "$REPO" --clobber
+            exit 0
+          fi
+          args=(--title "FastTunnel $VERSION" --generate-notes)
+          if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
+          gh release create "$VERSION" packages/* \
+            --repo "$REPO" "${args[@]}"

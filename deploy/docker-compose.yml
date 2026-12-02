@@ -1,0 +1,20 @@
+services:
+  fasttunnel:
+    image: ghcr.io/deltrivx/fasttunnel:latest
+    container_name: FastTunnel
+    restart: always
+    network_mode: host
+    volumes:
+      - ./config:/vols/config
+      # 自签证书持久化：容器内 /app/config 是镜像层，重启即丢，
+      # 不持久化的话每次重建都会换指纹，客户端全部要改。
+      - ./config/ft-server.pfx:/app/config/ft-server.pfx
+    environment:
+      - TZ=Asia/Shanghai
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    security_opt:
+      - no-new-privileges:true

@@ -1,0 +1,114 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="FastTunnel.Desktop.MainWindow"
+        Title="FastTunnel" Width="560" Height="660" MinWidth="440" MinHeight="520"
+        WindowStartupLocation="CenterScreen" Background="#F3F6FB" Foreground="#17243B">
+  <Window.Styles>
+    <Style Selector="Border.card">
+      <Setter Property="Background" Value="White" />
+      <Setter Property="BorderBrush" Value="#DEE6F1" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="14" />
+      <Setter Property="Padding" Value="19" />
+    </Style>
+    <Style Selector="TextBlock.hint">
+      <Setter Property="Foreground" Value="#4C5E75" />
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="TextWrapping" Value="Wrap" />
+    </Style>
+    <Style Selector="Button.action">
+      <Setter Property="MinHeight" Value="36" />
+      <Setter Property="Padding" Value="14,6" />
+    </Style>
+    <Style Selector="Button.row">
+      <Setter Property="MinHeight" Value="34" />
+      <Setter Property="Padding" Value="9,4" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+  </Window.Styles>
+
+  <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+    <StackPanel Margin="26,25,26,24" Spacing="15">
+      <StackPanel Spacing="6" Margin="1,0,1,0">
+        <TextBlock Text="FastTunnel" FontSize="26" FontWeight="SemiBold" />
+        <TextBlock Classes="hint" Text="把这台电脑上的网站发布到公网，一条隧道对应一个端口。" />
+      </StackPanel>
+
+      <Border Classes="card">
+        <StackPanel Spacing="10">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+            <TextBlock Text="连接账号" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center" />
+            <Button x:Name="SignInButton" Grid.Column="1" Classes="action" Click="SignIn" Content="登录" MinWidth="86" HorizontalContentAlignment="Center" />
+          </Grid>
+          <TextBlock x:Name="AccountHint" Classes="hint" Text="用浏览器登录门户，接入令牌会自动保存到这台电脑。" />
+          <TextBlock x:Name="MeshStatus" Classes="hint" TextWrapping="Wrap" IsVisible="False" />
+          <Button x:Name="MeshPermissionButton" Classes="action" Click="GrantMeshPermission" Content="授权创建虚拟网卡" HorizontalAlignment="Left" IsVisible="False" />
+          <Button x:Name="SignOutButton" Classes="action" Click="SignOut" Content="退出登录" HorizontalAlignment="Left" IsVisible="False" />
+          <StackPanel x:Name="PairingWait" IsVisible="False" Spacing="7">
+            <TextBlock x:Name="PairingStatus" Classes="hint" Text="在浏览器里点「确认登录」，这里会自动完成。" />
+            <Button x:Name="CopyLinkButton" Classes="action" Click="CopySignInLink" Content="复制登录链接" HorizontalAlignment="Left" />
+          </StackPanel>
+        </StackPanel>
+      </Border>
+
+      <Border x:Name="PeerPortsPanel" Classes="card" IsVisible="False">
+        <StackPanel Spacing="10">
+          <TextBlock Text="P2P 端口" FontSize="17" FontWeight="SemiBold" />
+          <TextBlock Classes="hint" Text="共享本机的 TCP 服务给同账号设备，或选择对端端口发起 UDP 打洞。" />
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+            <TextBox x:Name="PeerPublishPort" Watermark="本机 TCP 端口" AutomationProperties.Name="本机 TCP 端口" />
+            <Button Grid.Column="1" Classes="action" Click="PublishPeerPort" Content="共享端口" />
+          </Grid>
+          <StackPanel x:Name="PeerLocalPorts" Spacing="5" />
+          <TextBlock x:Name="PeerPublishStatus" Classes="hint" IsVisible="False" />
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+            <ComboBox x:Name="PeerRemotePorts" PlaceholderText="选择同账号设备的端口"
+                      AutomationProperties.Name="同账号设备的端口" HorizontalAlignment="Stretch"
+                      SelectionChanged="PeerPortSelectionChanged" />
+            <Button Grid.Column="1" Classes="action" Click="RefreshPeerPorts" Content="刷新" />
+          </Grid>
+          <TextBlock x:Name="PeerListStatus" Classes="hint" />
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Button x:Name="PeerConnectButton" Classes="action" Click="ConnectPeerPort" Content="打洞连接" IsEnabled="False" />
+            <Button x:Name="PeerCopyAddress" Classes="action" Click="CopyPeerAddress" Content="复制本机入口" IsVisible="False" />
+          </StackPanel>
+          <TextBlock x:Name="PeerConnectionStatus" Classes="hint" />
+        </StackPanel>
+      </Border>
+
+      <Border Classes="card">
+        <StackPanel Spacing="11">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+            <TextBlock Text="发布本地网站" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center" />
+            <Button x:Name="AddTunnelButton" Grid.Column="1" Classes="action" Click="AddTunnel" Content="＋ 添加一条" MinWidth="92" HorizontalContentAlignment="Center" />
+          </Grid>
+          <Grid ColumnDefinitions="*,104,34" ColumnSpacing="8">
+            <TextBlock Classes="hint" Text="公网域名（门户预留）" FontSize="12" />
+            <TextBlock Grid.Column="1" Classes="hint" Text="本机端口" FontSize="12" />
+          </Grid>
+          <StackPanel x:Name="TunnelList" Spacing="8" />
+          <TextBlock x:Name="PortHint" Classes="hint" Text="端口是这台电脑上网站正在监听的端口，等同命令行的 http &lt;本地端口&gt;。" />
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="StartButton" Classes="action accent" Click="StartPublishing" Content="启动全部" MinWidth="96" HorizontalContentAlignment="Center" />
+            <Button x:Name="StopButton" Classes="action" IsVisible="False" Click="StopPublishing" Content="停止" MinWidth="96" HorizontalContentAlignment="Center" />
+          </StackPanel>
+        </StackPanel>
+      </Border>
+
+      <Border Classes="card" Background="#F7FAFF">
+        <StackPanel Spacing="9">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+            <TextBlock Text="公网地址" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center" />
+            <Border Grid.Column="1" Background="#EAF1FC" Padding="9,4" CornerRadius="8">
+              <TextBlock x:Name="StatusText" Text="未启动" Foreground="#244982" FontSize="12" FontWeight="Medium" AutomationProperties.LiveSetting="Polite" />
+            </Border>
+          </Grid>
+          <TextBlock x:Name="StatusDetail" Classes="hint" Text="启动后，这里会显示可以分享的地址。" AutomationProperties.LiveSetting="Polite" />
+          <TextBlock x:Name="LocalSiteNote" Classes="hint" Foreground="#8A5A00" IsVisible="False" />
+          <StackPanel x:Name="AddressList" Spacing="7" />
+        </StackPanel>
+      </Border>
+    </StackPanel>
+  </ScrollViewer>
+</Window>
