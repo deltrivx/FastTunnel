@@ -52,6 +52,9 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
+          # 官方 Dockerfile 最后一个 stage 是 FastTunnel.Control（云控制面），
+          # 不指定 target 会构建出控制面镜像。服务端是 `final` 阶段。
+          target: final
           platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
