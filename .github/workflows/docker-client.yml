@@ -36,7 +36,6 @@ jobs:
       - name: Resolve upstream version
         id: ver
         run: |
-          # 优先用 tag 里的版本号（v3.10.3 -> 3.10.3），否则取上游最新 release
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             V="${GITHUB_REF#refs/tags/v}"
           else
@@ -50,16 +49,45 @@ jobs:
           echo "客户端版本: $V"
 
       - name: Download official ftc binary
+        id: dl
         run: |
           V="${{ steps.ver.outputs.version }}"
-          URL="https://github.com/FastTunnel/FastTunnel/releases/download/v${V}/ftc-linux-x64.tar.gz"
-          echo "下载: $URL"
-          curl -fsSL --retry 3 --retry-delay 5 -o ftc-linux-x64.tar.gz "$URL"
-          ls -lh ftc-linux-x64.tar.gz
-          # 校验包结构，避免上游改了打包格式导致镜像静默坏掉
-          tar -tzf ftc-linux-x64.tar.gz | head -5
-          tar -tzf ftc-linux-x64.tar.gz | grep -qx 'ftc-linux-x64/ftc' \
-            || { echo "::error::包里没有 ftc-linux-x64/ftc"; exit 1; }
+          BASE="https://github.com/FastTunnel/FastTunnel/releases/download/v${V}"
+
+          # 上游在不同版本改过产物命名，按优先级依次尝试：
+          #   v3.10.15+  FastTunnel-CLI-v<ver>-NativeAOT-linux-x64.tar.gz
+          #   v3.10.x-   ftc-linux-x64.tar.gz
+          CANDIDATES=(
+            "FastTunnel-CLI-v${V}-NativeAOT-linux-x64.tar.gz"
+            "ftc-linux-x64.tar.gz"
+          )
+
+          OK=""
+          for NAME in "${CANDIDATES[@]}"; do
+            echo "尝试: $NAME"
+            if curl -fsSL --retry 2 --retry-delay 3 -o ftc.tar.gz "${BASE}/${NAME}"; then
+              OK="$NAME"; echo "命中: $NAME"; break
+            fi
+            echo "  未找到，继续"
+          done
+
+          if [ -z "$OK" ]; then
+            echo "::error::上游 v${V} 没有可用的 linux-x64 客户端包"
+            exit 1
+          fi
+
+          ls -lh ftc.tar.gz
+          echo "包内结构:"
+          tar -tzf ftc.tar.gz | head -6
+
+          # 校验包里确实有 ftc 可执行文件（目录名随版本变，不写死）
+          FTC_PATH="$(tar -tzf ftc.tar.gz | grep -E '(^|/)ftc$' | head -1)"
+          if [ -z "$FTC_PATH" ]; then
+            echo "::error::包里没有 ftc 可执行文件"
+            exit 1
+          fi
+          echo "ftc 路径: $FTC_PATH"
+          echo "ftc_path=$FTC_PATH" >> "$GITHUB_OUTPUT"
 
       - name: Extract metadata
         id: meta
@@ -85,6 +113,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             FTC_VERSION=${{ steps.ver.outputs.version }}
+            FTC_PATH=${{ steps.dl.outputs.ftc_path }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: true

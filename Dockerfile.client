@@ -1,11 +1,13 @@
 # FastTunnel 客户端镜像
 #
-# 直接用官方 Release 提供的 NativeAOT 二进制（ftc-linux-x64），
-# 不在镜像内编译：官方二进制是单文件、零运行时依赖，
-# 比自己 dotnet publish 出 AOT 快得多，且与上游发布产物完全一致。
+# 直接用官方 Release 提供的 NativeAOT 二进制，不在镜像内编译：
+# 官方产物是单文件、零运行时依赖，与上游发布完全一致，构建也快。
+#
+# 上游在不同版本改过包内目录名，因此由 workflow 探测出 ftc 的真实路径，
+# 通过 FTC_PATH 传进来，这里不写死。
 #
 # 构建：
-#   docker build -f Dockerfile.client -t ftc .
+#   docker build -f Dockerfile.client --build-arg FTC_PATH=xxx/ftc -t ftc .
 
 FROM alpine:3.21
 
@@ -13,26 +15,34 @@ FROM alpine:3.21
 RUN apk add --no-cache libc6-compat gcompat ca-certificates tzdata \
  && rm -rf /var/cache/apk/*
 
-ARG FTC_VERSION=3.10.3
-ARG FTC_TARBALL=ftc-linux-x64.tar.gz
+ARG FTC_VERSION=unknown
+ARG FTC_PATH=ftc-linux-x64/ftc
+ARG FTC_TARBALL=ftc.tar.gz
 
-# 构建上下文里由 workflow 预先下载好官方包
-COPY ${FTC_TARBALL} /tmp/
-RUN mkdir -p /app \
- && tar -xzf /tmp/${FTC_TARBALL} -C /tmp \
- && mv /tmp/ftc-linux-x64/ftc /app/ftc \
- && mv /tmp/ftc-linux-x64/ftc.ini /app/ftc.ini.example \
- && chmod +x /app/ftc \
- && rm -rf /tmp/ftc-linux-x64 /tmp/${FTC_TARBALL}
+LABEL org.opencontainers.image.title="FastTunnel Client" \
+      org.opencontainers.image.description="FastTunnel 客户端（官方 NativeAOT 二进制）" \
+      org.opencontainers.image.version="${FTC_VERSION}" \
+      org.opencontainers.image.source="https://github.com/deltrivx/FastTunnel"
+
+COPY ${FTC_TARBALL} /tmp/ftc.tar.gz
+
+RUN set -eux; \
+    mkdir -p /app; \
+    tar -xzf /tmp/ftc.tar.gz -C /tmp; \
+    test -f "/tmp/${FTC_PATH}"; \
+    mv "/tmp/${FTC_PATH}" /app/ftc; \
+    chmod +x /app/ftc; \
+    # 同目录的 ftc.ini 作为示例保留
+    INI="$(dirname "/tmp/${FTC_PATH}")/ftc.ini"; \
+    [ -f "$INI" ] && mv "$INI" /app/ftc.ini.example || true; \
+    rm -rf /tmp/ftc.tar.gz /tmp/*NativeAOT* /tmp/ftc-linux-x64 2>/dev/null || true; \
+    /app/ftc version
 
 WORKDIR /app
-
-# 配置文件由宿主机挂载到 /app/ftc.ini
-VOLUME ["/app/config"]
 
 ENV TZ=Asia/Shanghai
 
 # ftc 不监听任何端口，只主动外连服务端，因此无需 EXPOSE。
-# start 子命令读取同目录的 ftc.ini
+# start 子命令读取 /app/ftc.ini（由宿主机挂载）
 ENTRYPOINT ["/app/ftc"]
 CMD ["start"]
