@@ -1,0 +1,153 @@
+name: Auto Update (Upstream Sync)
+
+# 自动跟进上游 FastTunnel 的新版本：
+#   1. 每天定时检查上游最新 release
+#   2. 如果比我仓库里最新的 v* tag 新，就自动从上游 v3 分支同步源码
+#   3. 打一个新的 v* tag，触发 docker.yml / docker-client.yml 重新构建镜像
+#
+# 服务端和客户端是同一个 tag 触发的两个 workflow，因此一次同步两边镜像同时更新。
+
+on:
+  schedule:
+    # 每天 03:17 UTC（北京时间 11:17），避开整点高峰
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '强制同步（即使上游版本不比本地新）'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  UPSTREAM: FastTunnel/FastTunnel
+  UPSTREAM_BRANCH: v3
+
+jobs:
+  sync:
+    name: Sync upstream and retag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GHCR_TOKEN || github.token }}
+
+      - name: Resolve upstream latest version
+        id: up
+        run: |
+          LATEST="$(curl -fsSL --retry 3 \
+            https://api.github.com/repos/${UPSTREAM}/releases/latest | jq -r .tag_name)"
+          V="${LATEST#v}"
+          if [ -z "$V" ] || [ "$V" = "null" ]; then
+            echo "::error::无法获取上游最新版本"
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "上游最新: $V"
+
+      - name: Resolve local latest tag
+        id: local
+        run: |
+          # 取本仓库已有的 v* tag，按版本号排序取最大
+          LATEST_TAG="$(git tag -l 'v*' --sort=-v:refname | head -1)"
+          if [ -z "$LATEST_TAG" ]; then
+            echo "本地无 tag"
+            echo "version=0.0.0" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+          else
+            echo "本地最新: $LATEST_TAG"
+            echo "version=${LATEST_TAG#v}" >> "$GITHUB_OUTPUT"
+            echo "tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decide whether to sync
+        id: decide
+        run: |
+          UP="${{ steps.up.outputs.version }}"
+          LOCAL="${{ steps.local.outputs.version }}"
+          FORCE="${{ github.event.inputs.force }}"
+          # 用 sort -V 判断上游是否更新
+          HIGHEST="$(printf '%s\n%s\n' "$UP" "$LOCAL" | sort -V | tail -1)"
+          if [ "$FORCE" = "true" ]; then
+            echo "强制同步"
+            echo "sync=true" >> "$GITHUB_OUTPUT"
+          elif [ "$UP" != "$LOCAL" ] && [ "$HIGHEST" = "$UP" ]; then
+            echo "上游更新: $LOCAL -> $UP"
+            echo "sync=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "已是最新（上游 $UP / 本地 $LOCAL），跳过"
+            echo "sync=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch upstream source
+        if: steps.decide.outputs.sync == 'true'
+        run: |
+          V="${{ steps.up.outputs.version }}"
+          echo "拉取上游 v${V} 源码"
+          curl -fsSL --retry 3 -o /tmp/upstream.tar.gz \
+            "https://github.com/${UPSTREAM}/archive/refs/tags/v${V}.tar.gz"
+          rm -rf /tmp/upstream && mkdir -p /tmp/upstream
+          tar -xzf /tmp/upstream.tar.gz -C /tmp/upstream --strip-components=1
+          echo "上游源码解压完成"
+          ls /tmp/upstream | head -10
+
+      - name: Replace source (keep our deploy files)
+        if: steps.decide.outputs.sync == 'true'
+        run: |
+          # 备份本项目自己维护的文件，上游同步后恢复
+          mkdir -p /tmp/keep
+          for f in .github/workflows/docker.yml \
+                   .github/workflows/docker-client.yml \
+                   .github/workflows/auto-update.yml \
+                   Dockerfile.client \
+                   README_REPO.md; do
+            [ -f "$f" ] && { mkdir -p "/tmp/keep/$(dirname "$f")"; cp -a "$f" "/tmp/keep/$f"; }
+          done
+          [ -d deploy ] && cp -a deploy /tmp/keep/deploy
+
+          # 用上游源码替换（保留 .git）
+          find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          cp -a /tmp/upstream/. .
+
+          # 恢复我们的文件（覆盖上游同名文件）
+          cp -a /tmp/keep/. .
+
+          echo "同步完成，当前根目录："
+          ls | head -20
+
+      - name: Commit and tag
+        if: steps.decide.outputs.sync == 'true'
+        run: |
+          V="${{ steps.up.outputs.version }}"
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "源码无变化，仅补 tag"
+          else
+            git commit -m "chore: 同步上游 FastTunnel v${V}"
+            git push origin HEAD:main
+          fi
+          # 打 tag 并推送，触发镜像构建
+          if git rev-parse "v${V}" >/dev/null 2>&1; then
+            echo "tag v${V} 已存在，删除后重建"
+            git tag -d "v${V}"
+            git push origin ":refs/tags/v${V}" || true
+          fi
+          git tag -a "v${V}" -m "FastTunnel v${V} (auto-synced from upstream)"
+          git push origin "v${V}"
+          echo "已推送 tag v${V}，镜像构建将由 docker.yml / docker-client.yml 触发"
+
+      - name: Summary
+        run: |
+          echo "### 上游同步" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| 项 | 值 |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| 上游最新 | ${{ steps.up.outputs.version }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| 本地最新 | ${{ steps.local.outputs.version }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| 是否同步 | ${{ steps.decide.outputs.sync }} |" >> $GITHUB_STEP_SUMMARY
