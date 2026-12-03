@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Styling;
@@ -8,10 +9,24 @@ namespace FastTunnel.Desktop;
 internal static class Program
 {
     [STAThread]
-    private static void Main(string[] args) =>
+    private static void Main(string[] args)
+    {
+        if (args is ["--after-process", var value] && int.TryParse(value, out var previousId))
+        {
+            try
+            {
+                using var previous = Process.GetProcessById(previousId);
+                if (!previous.WaitForExit(30_000))
+                    return;
+            }
+            catch (ArgumentException) { }
+        }
         AppBuilder.Configure<DesktopApplication>()
-            .UsePlatformDetect()
+            .UseWin32()
+            .UseSkia()
+            .UseHarfBuzz()
             .StartWithClassicDesktopLifetime(args);
+    }
 }
 
 internal sealed class DesktopApplication : Application

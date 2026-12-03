@@ -212,6 +212,9 @@ public class FastTunnelClient : IFastTunnelClient
     /// </summary>
     private async Task RefreshRosterAsync(CancellationToken cancellationToken)
     {
+        if (!ClientConfig.UseServerTunnelRoster)
+            return;
+
         if (rosterDirectory == null)
         {
             try
@@ -338,7 +341,7 @@ public class FastTunnelClient : IFastTunnelClient
         if (!ControlProtocol.IsStructured(payload)) return;
         try
         {
-            var pong = JsonSerializer.Deserialize<HeartbeatMessage>(payload, ControlProtocol.JsonOptions);
+            var pong = JsonSerializer.Deserialize(payload, ProtocolJsonContext.Default.HeartbeatMessage);
             if (pong == null || pong.SentAt <= 0) return;
             var elapsed = unchecked(Environment.TickCount64 - pong.SentAt);
             if (elapsed is >= 0 and < 60_000)

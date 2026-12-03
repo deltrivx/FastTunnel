@@ -36,18 +36,43 @@
 
 v2 旧版文档（存档）：[快速开始](https://github.com/SpringHgui/opentask-doc/blob/master/docs/fasttunel/getting-started.md)
 
+## Windows 桌面客户端
+
+Windows 安装版 `FastTunnel-Desktop-v<version>-Setup-windows-x64-unsigned.msi` 是离线 MSI，安装时注册 L3 服务。日常以普通权限启动 FastTunnel；打开「无人登录时保持 L3 在线」后，服务会在系统启动时恢复 L3。签名、安装验收和微软商店送审见 [Windows 安装版说明](FastTunnel.WindowsInstaller/README.md)。
+
+便携版可解压 `FastTunnel-Desktop-v<version>-Portable-windows-x64.zip` 后运行 `FastTunnel.Desktop.exe`。便携包包含 Wintun，可直接离线运行。
+
+- 门户用户可以浏览器登录、发布 HTTP 或绑定已预留的 TCP 端口，并在同账号设备之间共享 TCP 端口或加入个人私网。
+- 自托管用户可以保存节点与令牌，使用 HTTP、TCP 或 UDP 映射，也可以用 `fte1` / `fte2` 入网码接入。
+- 已有 `ftc.ini` 或 JSON 配置时，可直接选择文件启动。无协调节点时，可用「P2P 手动配对」交换邀请和应答。
+- Windows 上创建虚拟网卡需要管理员权限。
+
+手动打开门户模式的客户端时，如果尚未登录或登录已失效，会自动打开浏览器。主动退出登录后，可通过「登录」重新打开浏览器。
+
+在各台设备用同一账号登录并开启「P2P 自动发现」，即可查看在线设备和共享端口。选择远端服务后，可填写本机监听端口。留空由系统分配，连接成功后会显示本机访问地址。
+
+每条公网隧道可单独开关。账号 P2P、L3、自托管入网和配置文件也有各自的开关。
+打开「开机自启」后，登录 Windows 时会恢复已开启的通道。L3 需要管理员权限时会弹出 Windows 授权确认。
+手动 P2P 配对使用本次会话的邀请和应答，重启后需要交换新的配对码。
+
+在 Windows x64 上执行 `pwsh -File FastTunnel.Desktop/publish-win.ps1` 可生成同一发布包。
+
+## 自托管下载
+
+服务端使用 `FastTunnel-Server-v<version>-NativeAOT-<系统>-<架构>`，命令行客户端单独下载 `FastTunnel-CLI-v<version>-*`。
+如果平台没有对应的原生包，可选 `FastTunnel-Server-v<version>-RequiresDotNet-any.tar.gz`，需要 .NET 11 ASP.NET Core Runtime。
+
 ## 客户端命令（ngrok 风格）
 
 客户端统一使用命令 `ftc`。在解压目录中，PowerShell 用 `.\ftc --help`，
 Linux 和 macOS 用 `./ftc --help`。把客户端目录加入
 `PATH` 后，就可以在任意目录使用 `ftc`。
 
-- Windows x64 用 `ftc-win-x64.zip`，解压后 `ftc.exe`、`ftc.ini` 和 `wintun.dll`
+- Windows x64 用 `FastTunnel-CLI-v<version>-NativeAOT-windows-x64.zip`，解压后 `ftc.exe`、`ftc.ini` 和 `wintun.dll`
   在同一目录。虚拟网卡组网请用管理员 PowerShell 运行 `.\ftc.exe mesh`。
-- Linux x64 和 macOS Apple 芯片分别用 `ftc-linux-x64.tar.gz` 和 `ftc-osx-arm64.tar.gz`。
-- 便携版（含 Intel Mac）用 `ftc-portable.tar.gz`，需先安装 .NET 11 ASP.NET Core Runtime。
+- Linux x64 和 macOS Apple 芯片分别用 `FastTunnel-CLI-v<version>-NativeAOT-linux-x64.tar.gz` 和 `FastTunnel-CLI-v<version>-NativeAOT-macos-arm64.tar.gz`。
 
-第一次先 `login` 保存接入凭据；之后每次只给本机端口即可。
+第一次先 `login` 保存接入凭据；之后每次只给本机端口即可。不带参数运行 `login` 会自动打开浏览器确认登录，确认后终端自动继续，不需要复制地址；无图形界面时退回打印地址，也可用 `FT_NO_BROWSER=1` 只打印地址。
 
 常驻隧道默认使用 [`ftc.ini`](FastTunnel.Client/ftc.ini)。按需取消注释并填写配置，
 在该文件所在目录运行 `ftc start`。已有 `appsettings.ini` 和 `appsettings.json` 仍可读取。
