@@ -6,8 +6,10 @@
 # 上游在不同版本改过包内目录名，因此由 workflow 探测出 ftc 的真实路径，
 # 通过 FTC_PATH 传进来，这里不写死。
 #
-# 构建：
-#   docker build -f Dockerfile.client --build-arg FTC_PATH=xxx/ftc -t ftc .
+# 布局约定：
+#   /usr/local/bin/ftc   可执行文件（不放在 /app，否则挂载 /app 时会被覆盖）
+#   /app                 工作目录，宿主机挂载 ftc.ini 到这里
+#   /app/ftc.ini.example 配置样例
 
 FROM alpine:3.21
 
@@ -30,19 +32,19 @@ RUN set -eux; \
     mkdir -p /app; \
     tar -xzf /tmp/ftc.tar.gz -C /tmp; \
     test -f "/tmp/${FTC_PATH}"; \
-    mv "/tmp/${FTC_PATH}" /app/ftc; \
-    chmod +x /app/ftc; \
-    # 同目录的 ftc.ini 作为示例保留
+    # 可执行文件放 /usr/local/bin，避免宿主挂载 /app 时被覆盖
+    mv "/tmp/${FTC_PATH}" /usr/local/bin/ftc; \
+    chmod 755 /usr/local/bin/ftc; \
     INI="$(dirname "/tmp/${FTC_PATH}")/ftc.ini"; \
     [ -f "$INI" ] && mv "$INI" /app/ftc.ini.example || true; \
     rm -rf /tmp/ftc.tar.gz /tmp/*NativeAOT* /tmp/ftc-linux-x64 2>/dev/null || true; \
-    /app/ftc version
+    /usr/local/bin/ftc version
 
 WORKDIR /app
 
 ENV TZ=Asia/Shanghai
 
 # ftc 不监听任何端口，只主动外连服务端，因此无需 EXPOSE。
-# start 子命令读取 /app/ftc.ini（由宿主机挂载）
-ENTRYPOINT ["/app/ftc"]
+# start 子命令读取工作目录 /app 下的 ftc.ini（由宿主机挂载）
+ENTRYPOINT ["/usr/local/bin/ftc"]
 CMD ["start"]
