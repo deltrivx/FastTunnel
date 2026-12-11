@@ -38,8 +38,10 @@ public class FastTunnelClientHandler
     private readonly BanRegistry? bans;
     private readonly ClientTokenDirectory? directory;
     private readonly PeerRegistry? registry;
-    private readonly PeerBroker peers = new();
-    private readonly CloudMeshDirectory cloudMesh = new();
+    // P2P 中继与共享端口台账由 FastTunnelServer 统一持有（在线聚合要读它），这里只是转发引用。
+    private PeerBroker peers => fastTunnelServer.Peers;
+    // 云 mesh 在线名册由 FastTunnelServer 统一持有，供在线聚合读取；这里只是转发引用。
+    private CloudMeshDirectory cloudMesh => fastTunnelServer.CloudMesh;
 
     public FastTunnelClientHandler(
         ILogger<FastTunnelClientHandler> logger, FastTunnelServer fastTunnelServer,
@@ -263,15 +265,17 @@ public class FastTunnelClientHandler
         var loggedIn = false;
         try
         {
-            var enforce = credential?.CloudGrant is not null || fastTunnelServer.ServerOption.CurrentValue.EnforceSingleSession;
-            var displaced = fastTunnelServer.OnClientLogin(client, enforce);
+            // 顶号键值由 OnClientLogin 依凭据类型决定：云凭据按设备去重（不同设备共存、同设备重连顶号），
+            // 非云具名凭据沿用 EnforceSingleSession 配置按主体去重。这里只透传配置，不再对云凭据恒开。
+            var displaced = fastTunnelServer.OnClientLogin(
+                client, fastTunnelServer.ServerOption.CurrentValue.EnforceSingleSession);
             loggedIn = true;
 
             if (displaced != null)
             {
-                logger.LogWarning("主体 {Subject} 重复登录：断开旧会话 {OldIp}，保留新会话 {NewIp}",
+                logger.LogWarning("主体 {Subject} 同设备重复登录：断开旧会话 {OldIp}，保留新会话 {NewIp}",
                     client.Subject, displaced.RemoteIpAddress, client.RemoteIpAddress);
-                fastTunnelServer.TerminateClient(displaced, "同主体重复登录");
+                fastTunnelServer.TerminateClient(displaced, "同设备重复登录");
             }
 
             using var clientCts = new CancellationTokenSource();

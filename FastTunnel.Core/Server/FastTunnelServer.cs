@@ -14,6 +14,7 @@ using System.Threading.Tasks;
 using FastTunnel.Core.Config;
 using FastTunnel.Core.Metrics;
 using FastTunnel.Core.Models;
+using FastTunnel.Core.P2P;
 using FastTunnel.Core.Security;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -57,6 +58,19 @@ public class FastTunnelServer
     /// </summary>
     public ConcurrentDictionary<Guid, TunnelClient> MuxClients { get; } = new();
 
+    /// <summary>
+    /// 云 mesh 在线名册：登录并持续心跳（周期性刷新 <c>/p2p/v1/network</c>）的设备在此登记，
+    /// 与是否建立隧道控制会话无关。由 <c>FastTunnelClientHandler</c> 在解析云凭据时刷新，
+    /// 在线聚合据此把「只登录、没跑隧道」的客户端也计入在线数。
+    /// </summary>
+    internal CloudMeshDirectory CloudMesh { get; } = new();
+
+    /// <summary>
+    /// P2P 中继与共享端口台账。由 <c>FastTunnelClientHandler</c> 在配对/发布时读写，
+    /// 在线聚合据此展示每台客户端正在共享的 P2P 端口。
+    /// </summary>
+    internal PeerBroker Peers { get; } = new();
+
     /// <summary>客户端上下线可能来自不同连接的任务，列表读写需要串行化。</summary>
     private readonly object clientsLock = new();
 
@@ -86,26 +100,21 @@ public class FastTunnelServer
     }
 
     /// <summary>
-    /// 强制断开一个客户端：摘掉 MuxClients 绑定，Logout 清理 WebList / ForwardList /
-    /// 监听与 mux 会话，最后 Abort 控制面。活动转发连接会随 CTS 一并取消。
+    /// 强制断开一个客户端：在线计数、<c>Clients</c> 列表、<c>MuxClients</c> 绑定与映射清理
+    /// 统一走幂等的 <see cref="OnClientLogout"/>，随后 Abort 控制面。
+    /// <para>
+    /// 之所以在此主动回收而不是只 Abort：经反向代理（ingress TLS 终结）接入的会话，
+    /// 其 <c>Abort()</c> 触发的收尾回调可能丢失或延迟，旧实现把减计数完全交给被踢会话自己的
+    /// <c>finally</c>，一旦回调没跑就会残留 <c>Clients</c> 条目、在线数虚高。幂等守卫保证
+    /// 即便被踢会话稍后又跑到自己的 <c>OnClientLogout</c>，也不会二次递减。
+    /// </para>
     /// </summary>
     /// <param name="client">要断开的会话。</param>
-    /// <param name="reason">写进日志的断链原因（访问阻断 / 同主体重复登录）。</param>
+    /// <param name="reason">写进日志的断链原因（访问阻断 / 同设备重复登录）。</param>
     public void TerminateClient(TunnelClient client, string reason = "访问阻断")
     {
-        if (client.MuxId != Guid.Empty)
-        {
-            MuxClients.TryRemove(new KeyValuePair<Guid, TunnelClient>(client.MuxId, client));
-        }
-
-        try
-        {
-            client.Logout();
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "熔断清理客户端会话时异常 {RemoteIp}", client.RemoteIpAddress);
-        }
+        // 幂等下线：减计数、摘 Clients / MuxClients、清映射只发生一次
+        OnClientLogout(client);
 
         try
         {
@@ -122,10 +131,18 @@ public class FastTunnelServer
     /// <summary>
     /// 登记一条在线会话。
     /// <para>
-    /// 一户一 token 下发 <paramref name="enforceSingleSession"/> 时，在 clientsLock 内原子地
-    /// 找出同主体的旧会话并返回给调用方去断开——两个并发登录不可能同时都认为自己是唯一会话。
-    /// 断链放在锁外执行，避免 Abort 触发的回调重入这把锁。
+    /// 顶号键值随凭据类型而变：
+    /// <list type="bullet">
+    /// <item><b>云凭据且带设备号（mesh）</b>：只在「同租户 + 同 <c>MeshDeviceId</c>」时顶掉旧会话，
+    /// 让一台设备重连收敛为单条；<b>不同设备并存</b>——一个账号两个客户端应各自在线。</item>
+    /// <item><b>云凭据但无设备号（普通隧道 token）</b>：一律共存，不再按主体互踢。多实例 / 多机器
+    /// 用同一 token 曾会被彼此顶下线、在线数在 0/1 抖动，这里是根因所在。</item>
+    /// <item><b>非云具名凭据</b>：维持原语义，按 <see cref="TunnelClient.Subject"/> 去重，
+    /// 且仅当 <paramref name="enforceSingleSession"/>（来自 <c>EnforceSingleSession</c> 配置）为真时生效。</item>
+    /// </list>
     /// </para>
+    /// <paramref name="enforceSingleSession"/> 在 clientsLock 内原子地找出应被顶掉的旧会话并返回给调用方去断开——
+    /// 两个并发登录不可能同时都认为自己是唯一会话。断链放在锁外执行，避免 Abort 触发的回调重入这把锁。
     /// </summary>
     /// <returns>被顶掉的旧会话；没有则为 null。</returns>
     internal TunnelClient? OnClientLogin(TunnelClient client, bool enforceSingleSession = false)
@@ -133,21 +150,53 @@ public class FastTunnelServer
         TunnelClient? displaced = null;
         lock (clientsLock)
         {
-            if (enforceSingleSession && client.HasNamedCredential)
-            {
-                displaced = Clients.FirstOrDefault(x =>
-                    !x.IsOffline
-                    && !ReferenceEquals(x, client)
-                    && string.Equals(x.Subject, client.Subject, StringComparison.OrdinalIgnoreCase));
-            }
-
+            displaced = FindDisplaceable(client, enforceSingleSession);
             Clients.Add(client);
         }
 
         Interlocked.Increment(ref ConnectedClientCount);
-        logger.LogInformation("客户端连接 {RemoteIp}（主体 {Subject}）当前在线数：{Count}",
-            client.RemoteIpAddress, client.Subject, ConnectedClientCount);
+        logger.LogInformation("客户端连接 {RemoteIp}（主体 {Subject}／设备 {Device}）当前在线数：{Count}",
+            client.RemoteIpAddress, client.Subject, client.DeviceId ?? "-", ConnectedClientCount);
         return displaced;
+    }
+
+    /// <summary>
+    /// 判定新登录应顶掉哪条既有在线会话。见 <see cref="OnClientLogin"/> 的键值规则。
+    /// 调用方须持有 <c>clientsLock</c>。
+    /// </summary>
+    private TunnelClient? FindDisplaceable(TunnelClient client, bool enforceSingleSession)
+    {
+        if (!client.HasNamedCredential)
+        {
+            // 旧版共享凭据 / 未认证：无可信主体身份，绝不参与顶号（与历史一致）。
+            return null;
+        }
+
+        if (client.IsCloudCredential)
+        {
+            var device = client.DeviceId;
+            if (string.IsNullOrEmpty(device))
+            {
+                // 普通云 token 多设备/多实例：允许共存，不按主体互踢。
+                return null;
+            }
+
+            return Clients.FirstOrDefault(x =>
+                !x.IsOffline
+                && !ReferenceEquals(x, client)
+                && string.Equals(x.Subject, client.Subject, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(x.DeviceId, device, StringComparison.Ordinal));
+        }
+
+        if (!enforceSingleSession)
+        {
+            return null;
+        }
+
+        return Clients.FirstOrDefault(x =>
+            !x.IsOffline
+            && !ReferenceEquals(x, client)
+            && string.Equals(x.Subject, client.Subject, StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>
@@ -164,12 +213,19 @@ public class FastTunnelServer
     }
 
     /// <summary>
-    /// 客户端退出
+    /// 客户端退出：回收在线计数与所有登记。以 <see cref="TunnelClient.ClaimLogoutOnce"/> 保证幂等——
+    /// 强制断开与会话自身收尾的 <c>finally</c> 都会调用它，只有第一次真正减计数与摘表，
+    /// 避免重复递减把在线数压到实际的 0 以下 / 误显示为 0。
     /// </summary>
     /// <param name="client"></param>
     /// <exception cref="NotImplementedException"></exception>
     internal void OnClientLogout(TunnelClient client)
     {
+        if (!client.ClaimLogoutOnce())
+        {
+            return;
+        }
+
         Interlocked.Decrement(ref ConnectedClientCount);
         logger.LogInformation($"客户端关闭  {client.RemoteIpAddress} 当前在线数：{ConnectedClientCount}");
         lock (clientsLock)
@@ -184,6 +240,128 @@ public class FastTunnelServer
 
         client.Logout();
     }
+
+    /// <summary>
+    /// 两层在线聚合：一个在线「用户」（云凭据按登录账号 <c>MeshAccountId</c> 归组，其余按
+    /// <see cref="TunnelClient.Subject"/>）名下可有多个在线「客户端」会话。既统计已建立隧道控制会话的
+    /// 客户端，也并入只在云 mesh 名册里心跳、没跑隧道的登录设备（按设备号去重，不重复计）。
+    /// 全部以当前 <see cref="SnapshotClients"/> 快照与 <see cref="CloudMesh"/> 在线成员为准，
+    /// 不依赖可能漂移的 <see cref="ConnectedClientCount"/>。
+    /// </summary>
+    public OnlineSummaryView BuildOnlineSummary()
+    {
+        var byUser = new Dictionary<string, List<ClientSessionView>>(StringComparer.OrdinalIgnoreCase);
+        var clientsOnline = 0;
+        var countedDevices = new HashSet<string>(StringComparer.Ordinal);
+
+        // P2P 共享端口：按设备号聚合，供在线视图展示每台客户端正在共享的端口。
+        var p2pByDevice = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        foreach (var (_, deviceId, port) in Peers.SharedPorts())
+        {
+            if (deviceId.Length == 0)
+            {
+                continue;
+            }
+
+            if (!p2pByDevice.TryGetValue(deviceId, out var ports))
+            {
+                p2pByDevice[deviceId] = ports = new List<int>();
+            }
+
+            if (!ports.Contains(port))
+            {
+                ports.Add(port);
+            }
+        }
+
+        // L3 在线成员：设备号 → 虚拟 IP（只有登录并心跳、在 mesh 名册里的设备才算已入网）。
+        var meshByDevice = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (deviceId, _, ip) in CloudMesh.OnlineMembers())
+        {
+            meshByDevice[deviceId] = ip;
+        }
+
+        foreach (var client in SnapshotClients())
+        {
+            if (client.IsOffline)
+            {
+                continue;
+            }
+
+            clientsOnline++;
+            var device = client.DeviceId;
+            if (device is { Length: > 0 })
+            {
+                countedDevices.Add(device);
+            }
+
+            var user = UserKey(client);
+            if (!byUser.TryGetValue(user, out var sessions))
+            {
+                byUser[user] = sessions = new List<ClientSessionView>();
+            }
+
+            sessions.Add(new ClientSessionView(
+                device,
+                client.RemoteIpAddress?.ToString() ?? string.Empty,
+                client.ProtocolVersion,
+                BuildServices(device, client, p2pByDevice, meshByDevice)));
+        }
+
+        // 并入云 mesh 在线存在：已登录并持续心跳、但没有隧道会话的设备。按设备号去重，
+        // 已在隧道会话里数过的设备不再重复计入。
+        foreach (var (deviceId, accountId, ip) in CloudMesh.OnlineMembers())
+        {
+            if (!countedDevices.Add(deviceId))
+            {
+                continue;
+            }
+
+            clientsOnline++;
+            if (!byUser.TryGetValue(accountId, out var sessions))
+            {
+                byUser[accountId] = sessions = new List<ClientSessionView>();
+            }
+
+            sessions.Add(new ClientSessionView(deviceId, string.Empty, 0,
+                new ClientServiceView([], [], P2pPortsOf(deviceId, p2pByDevice), ip)));
+        }
+
+        var users = new OnlineUserView[byUser.Count];
+        var i = 0;
+        foreach (var (user, sessions) in byUser)
+        {
+            users[i++] = new OnlineUserView(user, sessions.Count, sessions.ToArray());
+        }
+
+        return new OnlineSummaryView(byUser.Count, clientsOnline, users);
+    }
+
+    /// <summary>汇总一台在线客户端会话当前打开的服务：Web 站点、端口转发、P2P 共享端口、L3 虚拟 IP。</summary>
+    private static ClientServiceView BuildServices(string? device, TunnelClient client,
+        Dictionary<string, List<int>> p2pByDevice, Dictionary<string, string> meshByDevice)
+    {
+        var webs = client.SnapshotWebs();
+        var forwards = client.SnapshotForwards();
+        var hasDevice = device is { Length: > 0 };
+        return new ClientServiceView(
+            [.. webs.Select(w => w.Host)],
+            [.. forwards.Select(f => new ForwardServiceView(f.RemotePort, f.Protocol, f.LocalIp, f.LocalPort))],
+            hasDevice ? P2pPortsOf(device!, p2pByDevice) : [],
+            hasDevice && meshByDevice.TryGetValue(device!, out var ip) ? ip : null);
+    }
+
+    private static IReadOnlyList<int> P2pPortsOf(string device, Dictionary<string, List<int>> p2pByDevice) =>
+        p2pByDevice.TryGetValue(device, out var ports)
+            ? [.. ports.Order()]
+            : [];
+
+    /// <summary>在线「用户」归组键：云凭据按登录账号（MeshAccountId），其余按主体 Id。</summary>
+    private static string UserKey(TunnelClient client) =>
+        client.Credential?.CloudGrant?.MeshAccountId is { Length: > 0 } account ? account : client.Subject;
+
+    /// <summary>当前在线「用户」数（不同主体的在线会话数），供 /healthz 与 /metrics 聚合上报。</summary>
+    public int CountOnlineUsers() => BuildOnlineSummary().UsersOnline;
 
     /// <summary>
     /// MUX 连接可能与 LogIn 消息并发到达（客户端拿到登录成功就建连，
@@ -298,3 +476,28 @@ public class FastTunnelServer
         ForwardList.TryRemove(new KeyValuePair<int, ForwardInfo<ForwardHandlerArg>>(port, info));
     }
 }
+
+/// <summary>一条端口转发服务：公网端口/协议 → 本机地址端口。</summary>
+public sealed record ForwardServiceView(int RemotePort, string Protocol, string LocalIp, int LocalPort);
+
+/// <summary>一台在线客户端当前打开的服务清单。</summary>
+public sealed record ClientServiceView(
+    IReadOnlyList<string> Webs,
+    IReadOnlyList<ForwardServiceView> Forwards,
+    IReadOnlyList<int> P2pPorts,
+    string? L3Address);
+
+/// <summary>单个在线客户端会话的视图（不含 token 明文，只给归属主体/设备/来源与其打开的服务，供运营查看）。</summary>
+public sealed record ClientSessionView(string? DeviceId, string RemoteIp, int ProtocolVersion, ClientServiceView Services);
+
+/// <summary>一个在线「用户」（按主体聚合）及其名下在线客户端会话。</summary>
+public sealed record OnlineUserView(
+    string Subject,
+    int Clients,
+    IReadOnlyList<ClientSessionView> Sessions);
+
+/// <summary>两层在线聚合结果：在线用户数 + 在线客户端会话总数 + 每个用户的客户端明细。</summary>
+public sealed record OnlineSummaryView(
+    int UsersOnline,
+    int ClientsOnline,
+    IReadOnlyList<OnlineUserView> Users);
